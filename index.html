@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Chess vs. Gemini</title>
+  <title>Chess vs. Gemini (Chat Style)</title>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
   <style>
     :root {
@@ -19,6 +19,7 @@
       --highlight: rgba(250, 204, 21, 0.45);
       --selected: rgba(56, 189, 248, 0.55);
       --check: radial-gradient(circle, rgba(239, 68, 68, 0.9) 0%, rgba(239, 68, 68, 0.35) 60%, transparent 75%);
+      --warn: #fbbf24;
       --danger: #ef4444;
       --success: #22c55e;
     }
@@ -55,6 +56,7 @@
       display: flex;
       align-items: center;
       gap: 10px;
+      flex-wrap: wrap;
     }
 
     .brand h1 {
@@ -68,9 +70,9 @@
       font-weight: 600;
       padding: 3px 8px;
       border-radius: 999px;
-      background: rgba(34, 197, 94, 0.15);
-      color: #4ade80;
-      border: 1px solid rgba(34, 197, 94, 0.35);
+      background: rgba(56, 189, 248, 0.15);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
     }
 
     .api-bar {
@@ -417,7 +419,7 @@
     }
 
     .move-list {
-      max-height: 230px;
+      max-height: 220px;
       overflow-y: auto;
       background: rgba(15, 23, 42, 0.55);
       border: 1px solid var(--panel-border);
@@ -440,6 +442,11 @@
 
     .move-num {
       color: var(--muted);
+    }
+
+    .illegal-tag {
+      color: var(--warn);
+      font-weight: 700;
     }
 
     .empty-moves {
@@ -521,7 +528,7 @@
   <header>
     <div class="brand">
       <h1>♟ Chess vs. Gemini</h1>
-      <span class="badge">Auto-Fallback Free Mode</span>
+      <span class="badge">Chat-Style (Moves Only)</span>
     </div>
 
     <div class="api-bar">
@@ -568,12 +575,12 @@
           <span id="statusText">Enter your Gemini API key & make a move!</span>
         </div>
         <div class="gemini-comment" id="geminiComment">
-          Gemini: "Ready whenever you are. Auto-Fallback will automatically pick the best available model!"
+          Gemini: "Ready! Send me moves like in chat—no board peek, and illegal moves are played as-is!"
         </div>
       </div>
 
       <div class="card">
-        <h2>Opponent & Fallback</h2>
+        <h2>Opponent & Rules</h2>
         <div class="field-row">
           <label for="modelSelect">Model Mode</label>
           <select id="modelSelect">
@@ -606,13 +613,15 @@
           <button id="newGameBtn" class="primary">New Game</button>
           <button id="switchSideBtn">Play as Black</button>
           <button id="undoBtn">Undo Turn</button>
+          <button id="retryBtn">Retry Gemini</button>
+          <button id="illegalModeBtn">Rules: Allow Illegal</button>
           <button id="flipBtn">Flip Board</button>
-          <button id="copyPgnBtn">Copy PGN</button>
+          <button id="copyPgnBtn">Copy Moves</button>
           <button id="soundBtn">Sound: On</button>
         </div>
 
         <p class="hint">
-          In <strong>Auto</strong> mode, if a model hits high demand or daily quota, the app automatically switches to the next Gemini/Gemma bucket and retries on rate-limit spikes.
+          Gemini only receives the move list (e.g., <code>1. e4 e5 2. Nf3</code>)—no board state or legal-move list. Illegal moves from Gemini are marked with <code>*</code> and played on the board anyway!
           Get a free key in <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>.
         </p>
       </div>
@@ -655,8 +664,7 @@
     const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
     const RANKS = ['8', '7', '6', '5', '4', '3', '2', '1'];
 
-    // --- Model Registry & Parameter Compatibility ---
-    // Each model has its own independent quota bucket in Google AI Studio.
+    // --- Model Registry & Fallback Order ---
     const MODEL_PROFILES = {
       'gemini-3.5-flash-lite': { label: 'Gemini 3.5 Flash-Lite', family: 'gemini34' },
       'gemini-3.1-flash-lite': { label: 'Gemini 3.1 Flash-Lite', family: 'gemini34' },
@@ -672,8 +680,6 @@
       'gemini-4-carbon':       { label: 'Gemini 4 Carbon',       family: 'gemini34' }
     };
 
-    // Priority order for Auto mode: starts with high-RPD smart free models,
-    // falls back through Gemma 4, legacy Gemini 2.5, Gemma 3, and bonus Flash models.
     const AUTO_FALLBACK_ORDER = [
       'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite',
@@ -687,11 +693,11 @@
       'gemini-4-hydrogen'
     ];
 
-    // Tracks temporary cooldown timestamps per model so we don't waste retries on exhausted buckets
     const modelCooldownUntil = {};
 
     // --- State ---
     const game = new Chess();
+    let customHistory = []; // [{ san, color, from, to, capturedType, isIllegal, fenAfter }]
     let humanColor = 'w';
     let flipped = false;
     let selectedSquare = null;
@@ -699,6 +705,7 @@
     let lastMove = null;
     let isThinking = false;
     let soundEnabled = true;
+    let allowIllegalMoves = true;
     let abortController = null;
     let pendingPromotion = null;
     let apiKey = '';
@@ -716,6 +723,8 @@
     const newGameBtn = document.getElementById('newGameBtn');
     const switchSideBtn = document.getElementById('switchSideBtn');
     const undoBtn = document.getElementById('undoBtn');
+    const retryBtn = document.getElementById('retryBtn');
+    const illegalModeBtn = document.getElementById('illegalModeBtn');
     const flipBtn = document.getElementById('flipBtn');
     const copyPgnBtn = document.getElementById('copyPgnBtn');
     const soundBtn = document.getElementById('soundBtn');
@@ -792,12 +801,9 @@
       } catch (_) {}
     }
 
-    // --- Abortable Sleep ---
     function abortableSleep(ms, signal) {
       return new Promise((resolve, reject) => {
-        if (signal?.aborted) {
-          return reject(new DOMException('Aborted', 'AbortError'));
-        }
+        if (signal?.aborted) return reject(new DOMException('Aborted', 'AbortError'));
         const timer = setTimeout(() => {
           signal?.removeEventListener('abort', onAbort);
           resolve();
@@ -981,6 +987,16 @@
       const moveResult = game.move(moveObj);
       if (!moveResult) return;
 
+      customHistory.push({
+        san: moveResult.san,
+        color: moveResult.color,
+        from: moveResult.from,
+        to: moveResult.to,
+        capturedType: moveResult.captured || null,
+        isIllegal: false,
+        fenAfter: game.fen()
+      });
+
       lastMove = { from: moveResult.from, to: moveResult.to };
       clearSelection();
       playSound(game.in_check() ? 'check' : (moveResult.captured ? 'capture' : 'move'));
@@ -989,6 +1005,19 @@
       if (!game.game_over()) {
         requestGeminiMove();
       }
+    }
+
+    // --- Notation Formatting (Sent to Gemini in Chat Style) ---
+    function formatMovesString() {
+      if (customHistory.length === 0) return '';
+      const chunks = [];
+      for (let i = 0; i < customHistory.length; i += 2) {
+        const moveNum = Math.floor(i / 2) + 1;
+        const wMove = customHistory[i].san;
+        const bMove = customHistory[i + 1] ? ` ${customHistory[i + 1].san}` : '';
+        chunks.push(`${moveNum}. ${wMove}${bMove}`);
+      }
+      return chunks.join(' ');
     }
 
     // --- UI Updates ---
@@ -1019,9 +1048,8 @@
       }
 
       const captured = { w: [], b: [] };
-      const history = game.history({ verbose: true });
-      for (const m of history) {
-        if (m.captured) captured[m.color].push(m.captured);
+      for (const m of customHistory) {
+        if (m.capturedType) captured[m.color].push(m.capturedType);
       }
 
       const scoreOf = (color) => captured[color].reduce((sum, t) => sum + PIECE_VALUES[t], 0);
@@ -1051,20 +1079,27 @@
     }
 
     function renderMoveList() {
-      const history = game.history();
-      if (history.length === 0) {
+      if (customHistory.length === 0) {
         moveListEl.innerHTML = '<div class="empty-moves">No moves yet.</div>';
         return;
       }
 
+      const formatCell = (entry) => {
+        if (!entry) return '';
+        if (entry.isIllegal) {
+          return `<span class="illegal-tag" title="Illegal move played by Gemini">${entry.san}*</span>`;
+        }
+        return entry.san;
+      };
+
       moveListEl.innerHTML = '';
-      for (let i = 0; i < history.length; i += 2) {
+      for (let i = 0; i < customHistory.length; i += 2) {
         const row = document.createElement('div');
         row.className = 'move-row';
         row.innerHTML = `
           <span class="move-num">${Math.floor(i / 2) + 1}.</span>
-          <span>${history[i]}</span>
-          <span>${history[i + 1] || ''}</span>
+          <span>${formatCell(customHistory[i])}</span>
+          <span>${formatCell(customHistory[i + 1])}</span>
         `;
         moveListEl.appendChild(row);
       }
@@ -1079,7 +1114,8 @@
     }
 
     function updateStatusUI() {
-      undoBtn.disabled = isThinking || game.history().length === 0;
+      undoBtn.disabled = isThinking || customHistory.length === 0;
+      retryBtn.disabled = isThinking || game.game_over() || game.turn() === humanColor;
 
       if (game.in_checkmate()) {
         const winner = game.turn() === humanColor ? 'Gemini wins by checkmate!' : 'You win by checkmate!';
@@ -1104,18 +1140,18 @@
       }
 
       if (isThinking) {
-        setStatus('Finding best available model & thinking...');
+        setStatus('Sending moves to Gemini...');
       } else if (!apiKey) {
         setStatus('Save your Gemini API key above to start.');
       } else if (game.turn() === humanColor) {
         setStatus(game.in_check() ? 'Your turn — You are in CHECK!' : 'Your turn to move.');
       } else {
-        setStatus("Gemini's turn...");
+        setStatus("Gemini's turn (click Retry Gemini if needed).");
       }
     }
 
-    // --- Move & JSON Parsing ---
-    function parseMoveLeniently(rawMove) {
+    // --- Legal + Force-Apply (Illegal) Move Execution ---
+    function tryLegalMove(rawMove) {
       if (!rawMove || typeof rawMove !== 'string') return null;
       const clean = rawMove.trim().replace(/^["'`]+|["'`]+$/g, '');
 
@@ -1128,24 +1164,162 @@
       const stripped = clean.replace(/[+#!?]+$/g, '').toLowerCase();
       const legalSans = game.moves();
       const matchedSan = legalSans.find(m => m.replace(/[+#!?]+$/g, '').toLowerCase() === stripped);
-      if (matchedSan) {
-        return game.move(matchedSan);
-      }
+      if (matchedSan) return game.move(matchedSan);
 
       const verboseMoves = game.moves({ verbose: true });
       const matchedUci = verboseMoves.find(m => (m.from + m.to + (m.promotion || '')).toLowerCase() === clean.toLowerCase());
-      if (matchedUci) {
-        return game.move(matchedUci.san);
-      }
+      if (matchedUci) return game.move(matchedUci.san);
 
       return null;
     }
 
-    function extractMoveAndComment(rawText, legalMoves) {
+    function sqCoords(sq) {
+      return { f: FILES.indexOf(sq[0]), r: RANKS.indexOf(sq[1]) };
+    }
+
+    function findSquaresWithPiece(type, color) {
+      const results = [];
+      const b = game.board();
+      for (let r = 0; r < 8; r++) {
+        for (let c = 0; c < 8; c++) {
+          const p = b[r][c];
+          if (p && p.type === type && p.color === color) {
+            results.push(FILES[c] + RANKS[r]);
+          }
+        }
+      }
+      return results;
+    }
+
+    function forceApplyIllegalMove(rawMove, color) {
+      const clean = rawMove.trim().replace(/^["'`]+|["'`]+$/g, '').replace(/[+#!?]+$/g, '');
+      const nextTurn = color === 'w' ? 'b' : 'w';
+      const rankHome = color === 'w' ? '1' : '8';
+
+      // Handle illegal castling (e.g., O-O through check or blocked pieces)
+      if (/^(O-O-O|0-0-0)$/i.test(clean)) {
+        const kFrom = findSquaresWithPiece('k', color)[0] || (`e${rankHome}`);
+        const kTo = `c${rankHome}`;
+        const rTo = `d${rankHome}`;
+        if (game.get(kTo)?.type === 'k' || game.get(rTo)?.type === 'k') return null;
+        if (game.get(kFrom)?.type === 'k') game.remove(kFrom);
+        if (game.get(`a${rankHome}`)?.type === 'r') game.remove(`a${rankHome}`);
+        game.put({ type: 'k', color }, kTo);
+        game.put({ type: 'r', color }, rTo);
+        return finalizeForcedFen(clean, color, kFrom, kTo, null);
+      }
+
+      if (/^(O-O|0-0)$/i.test(clean)) {
+        const kFrom = findSquaresWithPiece('k', color)[0] || (`e${rankHome}`);
+        const kTo = `g${rankHome}`;
+        const rTo = `f${rankHome}`;
+        if (game.get(kTo)?.type === 'k' || game.get(rTo)?.type === 'k') return null;
+        if (game.get(kFrom)?.type === 'k') game.remove(kFrom);
+        if (game.get(`h${rankHome}`)?.type === 'r') game.remove(`h${rankHome}`);
+        game.put({ type: 'k', color }, kTo);
+        game.put({ type: 'r', color }, rTo);
+        return finalizeForcedFen(clean, color, kFrom, kTo, null);
+      }
+
+      // Handle UCI (e.g., e7e5, e7e8q)
+      const uciMatch = clean.match(/^([a-h][1-8])([a-h][1-8])([qrbn])?$/i);
+      if (uciMatch) {
+        const fromSq = uciMatch[1].toLowerCase();
+        const toSq = uciMatch[2].toLowerCase();
+        const promo = uciMatch[3]?.toLowerCase() || null;
+        const srcPiece = game.get(fromSq);
+        const dstPiece = game.get(toSq);
+        if (dstPiece?.type === 'k') return null; // Never overwrite a King
+
+        const movedType = srcPiece ? srcPiece.type : 'p';
+        if (srcPiece) game.remove(fromSq);
+        const finalType = promo || (movedType === 'p' && (toSq[1] === '1' || toSq[1] === '8') ? 'q' : movedType);
+        game.put({ type: finalType, color }, toSq);
+        return finalizeForcedFen(clean, color, fromSq, toSq, dstPiece?.type || null);
+      }
+
+      // Handle SAN (e.g., Kh2, Nf3, Qxf7, Raxd1, e5, e8=Q)
+      let work = clean;
+      let promo = null;
+      const promoMatch = work.match(/=([QRBN])$/i);
+      if (promoMatch) {
+        promo = promoMatch[1].toLowerCase();
+        work = work.slice(0, -promoMatch[0].length);
+      }
+
+      const sqMatch = work.match(/([a-h][1-8])$/i);
+      if (!sqMatch) return null;
+      const toSq = sqMatch[1].toLowerCase();
+      const prefix = work.slice(0, -2).replace(/x/gi, '');
+
+      const dstPiece = game.get(toSq);
+      if (dstPiece?.type === 'k') return null; // Never delete a King
+
+      let pieceType = 'p';
+      let disambig = prefix;
+      if (prefix && /^[KQRBN]/.test(prefix)) {
+        pieceType = prefix[0].toLowerCase();
+        disambig = prefix.slice(1);
+      }
+
+      const fromFile = (disambig.match(/[a-h]/i) || [])[0]?.toLowerCase() || null;
+      const fromRank = (disambig.match(/[1-8]/) || [])[0] || null;
+
+      let candidates = findSquaresWithPiece(pieceType, color);
+      if (fromFile) {
+        const filtered = candidates.filter(sq => sq[0] === fromFile);
+        if (filtered.length > 0) candidates = filtered;
+      }
+      if (fromRank) {
+        const filtered = candidates.filter(sq => sq[1] === fromRank);
+        if (filtered.length > 0) candidates = filtered;
+      }
+
+      const targetXY = sqCoords(toSq);
+      candidates.sort((a, b) => {
+        const da = Math.abs(sqCoords(a).f - targetXY.f) + Math.abs(sqCoords(a).r - targetXY.r);
+        const db = Math.abs(sqCoords(b).f - targetXY.f) + Math.abs(sqCoords(b).r - targetXY.r);
+        return da - db;
+      });
+
+      const fromSq = candidates[0] || null;
+      if (fromSq) game.remove(fromSq);
+
+      const finalType = promo || (pieceType === 'p' && (toSq[1] === '1' || toSq[1] === '8') ? 'q' : pieceType);
+      game.put({ type: finalType, color }, toSq);
+
+      return finalizeForcedFen(clean, color, fromSq || toSq, toSq, dstPiece?.type || null);
+    }
+
+    function finalizeForcedFen(san, color, fromSq, toSq, capturedType) {
+      const nextTurn = color === 'w' ? 'b' : 'w';
+      const parts = game.fen().split(' ');
+      parts[1] = nextTurn;
+      parts[3] = '-'; // Clear en passant square
+      parts[4] = '0';
+      if (color === 'b') parts[5] = String((parseInt(parts[5], 10) || 1) + 1);
+
+      let loaded = game.load(parts.join(' '));
+      if (!loaded) {
+        parts[2] = '-'; // Fallback castling reset if needed
+        loaded = game.load(parts.join(' '));
+      }
+      if (!loaded) return null;
+
+      return {
+        san,
+        color,
+        from: fromSq,
+        to: toSq,
+        captured: capturedType,
+        isIllegal: true
+      };
+    }
+
+    function extractMoveAndComment(rawText) {
       if (!rawText) return null;
       const trimmed = rawText.trim();
 
-      // 1. Direct or fenced JSON parse
       const candidates = [trimmed, trimmed.replace(/```json|```/gi, '').trim()];
       const braceMatch = trimmed.match(/\{[\s\S]*\}/);
       if (braceMatch) candidates.push(braceMatch[0]);
@@ -1153,23 +1327,19 @@
       for (const c of candidates) {
         try {
           const obj = JSON.parse(c);
-          if (obj && typeof obj.move === 'string') {
+          if (obj && typeof obj.move === 'string' && obj.move.trim()) {
             return {
-              move: obj.move,
+              move: obj.move.trim(),
               comment: typeof obj.comment === 'string' ? obj.comment : ''
             };
           }
         } catch (_) {}
       }
 
-      // 2. Plain-text fallback if an older model forgot JSON formatting
-      const tokens = trimmed.split(/[\s,;"'()]+/).filter(Boolean);
-      for (const tok of tokens) {
-        const cleanTok = tok.replace(/[+#!?.,]+$/g, '');
-        const match = legalMoves.find(m => m.replace(/[+#!?]+$/g, '') === cleanTok);
-        if (match) {
-          return { move: match, comment: trimmed.slice(0, 140) };
-        }
+      // Plain-text fallback if an older model replies outside JSON
+      const moveMatch = trimmed.match(/\b(O-O-O|O-O|0-0-0|0-0|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?)\b/);
+      if (moveMatch) {
+        return { move: moveMatch[1], comment: trimmed.slice(0, 140) };
       }
 
       return null;
@@ -1181,22 +1351,18 @@
       const family = profile.family;
 
       if (family === 'gemma3') {
-        // Legacy Gemma 3 rejects system_instruction and JSON schema mode
         return {
           contents: [{
             role: 'user',
             parts: [{
-              text: `${systemPrompt}\n\n${userPrompt}\n\nRespond ONLY with a valid JSON object like {"move": "Nf3", "comment": "Developing the knight."} with no extra text.`
+              text: `${systemPrompt}\n\n${userPrompt}\n\nRespond ONLY with JSON: {"move": "e5", "comment": "Short comment."}`
             }]
           }],
-          generationConfig: {
-            temperature: 0.3
-          }
+          generationConfig: { temperature: 0.3 }
         };
       }
 
       if (family === 'gemma4') {
-        // Gemma 4 supports native JSON schema; folding system prompt into user avoids REST role errors
         return {
           contents: [{
             role: 'user',
@@ -1217,7 +1383,6 @@
       }
 
       if (family === 'gemini25') {
-        // Gemini 2.5 does NOT accept thinkingLevel (throws 400); uses optional thinkingBudget or omitted
         const genConfig = {
           responseMimeType: 'application/json',
           responseSchema: {
@@ -1238,7 +1403,6 @@
         };
       }
 
-      // Gemini 3.x & Gemini 4 models
       return {
         system_instruction: { parts: [{ text: systemPrompt }] },
         contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
@@ -1280,25 +1444,20 @@
       }
 
       const data = await response.json();
-      const text = data?.candidates?.[0]?.content?.parts
+      return data?.candidates?.[0]?.content?.parts
         ?.filter(p => typeof p.text === 'string')
         ?.map(p => p.text)
         ?.join('') || '';
-
-      return text;
     }
 
     function markCooldown(modelId, status, errMsg) {
       const lower = (errMsg || '').toLowerCase();
       if (status === 404 || lower.includes('not found') || lower.includes('not supported')) {
-        // Model unavailable for this key/region: skip for 1 hour
         modelCooldownUntil[modelId] = Date.now() + 60 * 60 * 1000;
       } else if (status === 429) {
-        // Daily RPD vs per-minute RPM cooldown
         const isDaily = lower.includes('day') || lower.includes('daily') || lower.includes('rpd') || lower.includes('quota exceeded for metric');
         modelCooldownUntil[modelId] = Date.now() + (isDaily ? 10 * 60 * 1000 : 45 * 1000);
       } else if (status === 503 || status === 500) {
-        // High demand / transient server overload
         modelCooldownUntil[modelId] = Date.now() + 20 * 1000;
       }
     }
@@ -1319,26 +1478,22 @@
       updateStatusUI();
       renderPlayersAndCaptured();
 
-      const geminiColorName = humanColor === 'w' ? 'Black' : 'White';
-      const legalMoves = game.moves();
-      const pgn = game.pgn() || '(Opening position — no moves played yet)';
-      const fen = game.fen();
+      const geminiColor = humanColor === 'w' ? 'b' : 'w';
+      const geminiColorName = geminiColor === 'w' ? 'White' : 'Black';
+      const movesStr = formatMovesString();
       const thinkingLevel = thinkingSelect.value;
       const selectedMode = modelSelect.value;
 
+      // Pure chat-style prompt: ONLY moves played so far, no FEN or board!
       const systemPrompt =
-        `You are a strong chess engine playing as ${geminiColorName}. ` +
-        `Analyze tactics, king safety, piece activity, and endgames. ` +
-        `You MUST pick exactly one move from the provided Legal Moves list using exact Standard Algebraic Notation (SAN). ` +
-        `Return JSON with "move" and a brief 1-sentence "comment".`;
+        `We are playing a casual chat game of chess. You are playing as ${geminiColorName}. ` +
+        `Track the board mentally from the moves played so far. ` +
+        `Respond with JSON containing your next move in standard chess notation (e.g. "e5", "Nf3", "O-O", "Kh2") and a short 1-sentence comment.`;
 
-      const baseUserPrompt =
-        `It is your turn as ${geminiColorName}.\n` +
-        `Current FEN: ${fen}\n` +
-        `Move History (PGN): ${pgn}\n` +
-        `Legal Moves (choose strictly from this list): ${JSON.stringify(legalMoves)}`;
+      const baseUserPrompt = movesStr
+        ? `Moves played so far:\n${movesStr}\n\nIt is your turn as ${geminiColorName}. What is your next move?`
+        : `You are playing White and have the opening move. What is your first move?`;
 
-      // Determine candidate list
       const baseList = selectedMode === 'auto'
         ? [...AUTO_FALLBACK_ORDER]
         : [selectedMode, ...AUTO_FALLBACK_ORDER.filter(m => m !== selectedMode)];
@@ -1352,11 +1507,10 @@
           const now = Date.now();
           let candidates = baseList.filter(m => (modelCooldownUntil[m] || 0) <= now);
 
-          // If all models are currently cooling down, wait briefly and retry
           if (candidates.length === 0) {
             const waitSec = 5 + round * 4;
             for (let s = waitSec; s > 0; s--) {
-              setStatus(`High demand across models — retrying automatically in ${s}s...`);
+              setStatus(`High demand — retrying automatically in ${s}s...`);
               await abortableSleep(1000, signal);
             }
             candidates = [...baseList];
@@ -1364,57 +1518,71 @@
 
           for (const modelId of candidates) {
             const label = (MODEL_PROFILES[modelId]?.label) || modelId;
-            setStatus(`Thinking with ${label}...`);
+            setStatus(`Asking ${label}...`);
 
             let userPrompt = baseUserPrompt;
+            const maxMoveAttempts = allowIllegalMoves ? 1 : 2;
 
-            // Up to 2 attempts per model in case it slips an illegal move string
-            for (let moveTry = 0; moveTry < 2; moveTry++) {
+            for (let moveTry = 0; moveTry < maxMoveAttempts; moveTry++) {
               try {
                 const rawText = await callSingleModel(modelId, systemPrompt, userPrompt, thinkingLevel, signal);
-                const extracted = extractMoveAndComment(rawText, legalMoves);
+                const extracted = extractMoveAndComment(rawText);
 
                 if (extracted) {
-                  const moveResult = parseMoveLeniently(extracted.move);
+                  let moveResult = tryLegalMove(extracted.move);
+                  let isIllegal = false;
+
+                  if (!moveResult && allowIllegalMoves) {
+                    moveResult = forceApplyIllegalMove(extracted.move, geminiColor);
+                    isIllegal = true;
+                  }
+
                   if (moveResult) {
+                    customHistory.push({
+                      san: moveResult.san,
+                      color: geminiColor,
+                      from: moveResult.from,
+                      to: moveResult.to,
+                      capturedType: moveResult.captured || null,
+                      isIllegal,
+                      fenAfter: game.fen()
+                    });
+
                     isThinking = false;
                     lastMove = { from: moveResult.from, to: moveResult.to };
-                    geminiComment.textContent = `${label} (${moveResult.san}): "${extracted.comment || 'Your move!'}"`;
+                    const tag = isIllegal ? `${moveResult.san}* (illegal!)` : moveResult.san;
+                    geminiComment.textContent = `${label} (${tag}): "${extracted.comment || 'Your move!'}"`;
                     playSound(game.in_check() ? 'check' : (moveResult.captured ? 'capture' : 'move'));
                     renderBoard();
                     return;
                   }
-                  userPrompt = baseUserPrompt + `\nCORRECTION: "${extracted.move}" is illegal. Pick an EXACT string from Legal Moves.`;
-                } else {
-                  userPrompt = baseUserPrompt + `\nCORRECTION: Reply with valid JSON containing an EXACT string from Legal Moves.`;
+
+                  if (!allowIllegalMoves) {
+                    userPrompt = baseUserPrompt + `\nNOTE: "${extracted.move}" is illegal in this position. Re-trace the moves from move 1 and play a legal move.`;
+                  } else {
+                    userPrompt = baseUserPrompt + `\nPlease reply with a chess square move like "Nf6" or "e5".`;
+                  }
                 }
               } catch (err) {
                 if (err.name === 'AbortError') throw err;
                 lastError = err;
-
-                // Stop immediately only on invalid API key / auth failure
-                if (err.status === 401 || err.status === 403) {
-                  throw err;
-                }
-
-                // For 429 / 503 / 500 / 404 / 400: mark cooldown and jump to next model
+                if (err.status === 401 || err.status === 403) throw err;
                 markCooldown(modelId, err.status, err.message);
                 break;
               }
             }
           }
 
-          // Finished full sweep of models without success; pause briefly before next round
           if (round < maxRounds - 1) {
             const pauseSec = 4 + round * 4;
             for (let s = pauseSec; s > 0; s--) {
-              setStatus(`Servers busy — retrying next available model in ${s}s...`);
+              setStatus(`Servers busy — retrying in ${s}s...`);
               await abortableSleep(1000, signal);
             }
           }
         }
 
-        throw lastError || new Error('All models are currently busy or out of daily quota.');
+        throw lastError || new Error('Could not get a move from Gemini right now.');
       } catch (err) {
         if (err.name === 'AbortError') return;
         isThinking = false;
@@ -1448,13 +1616,14 @@
       humanColor = asColor;
       flipped = humanColor === 'b';
       game.reset();
+      customHistory = [];
       clearSelection();
       lastMove = null;
       switchSideBtn.textContent = humanColor === 'w' ? 'Play as Black' : 'Play as White';
       geminiComment.textContent =
         humanColor === 'w'
-          ? 'Gemini: "New game! You have the white pieces."'
-          : 'Gemini: "New game! I have White — let me make the opening move."';
+          ? 'Gemini: "New game! You have White — play your opening move."'
+          : 'Gemini: "New game! I have White — let me open."';
       renderBoard();
 
       if (humanColor === 'b' && apiKey) {
@@ -1469,18 +1638,37 @@
     });
 
     undoBtn.addEventListener('click', () => {
-      if (isThinking || game.history().length === 0) return;
-      if (game.turn() === humanColor && game.history().length >= 2) {
-        game.undo();
-        game.undo();
+      if (isThinking || customHistory.length === 0) return;
+
+      if (game.turn() === humanColor && customHistory.length >= 2) {
+        customHistory.pop();
+        customHistory.pop();
       } else {
-        game.undo();
+        customHistory.pop();
       }
-      const hist = game.history({ verbose: true });
-      const prev = hist[hist.length - 1];
-      lastMove = prev ? { from: prev.from, to: prev.to } : null;
+
+      if (customHistory.length === 0) {
+        game.reset();
+        lastMove = null;
+      } else {
+        const prev = customHistory[customHistory.length - 1];
+        game.load(prev.fenAfter);
+        lastMove = { from: prev.from, to: prev.to };
+      }
+
       clearSelection();
       renderBoard();
+    });
+
+    retryBtn.addEventListener('click', () => {
+      if (!isThinking && !game.game_over() && game.turn() !== humanColor) {
+        requestGeminiMove();
+      }
+    });
+
+    illegalModeBtn.addEventListener('click', () => {
+      allowIllegalMoves = !allowIllegalMoves;
+      illegalModeBtn.textContent = allowIllegalMoves ? 'Rules: Allow Illegal' : 'Rules: Strict Legal';
     });
 
     flipBtn.addEventListener('click', () => {
@@ -1489,14 +1677,14 @@
     });
 
     copyPgnBtn.addEventListener('click', async () => {
-      const pgn = game.pgn() || '(No moves played yet)';
+      const moves = formatMovesString() || '(No moves played yet)';
       try {
-        await navigator.clipboard.writeText(pgn);
+        await navigator.clipboard.writeText(moves);
         const orig = copyPgnBtn.textContent;
         copyPgnBtn.textContent = 'Copied!';
         setTimeout(() => { copyPgnBtn.textContent = orig; }, 1400);
       } catch {
-        alert(pgn);
+        alert(moves);
       }
     });
 
