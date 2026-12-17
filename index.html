@@ -269,6 +269,15 @@
       pointer-events: none;
     }
 
+    .square.in-check::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle, rgba(239, 68, 68, 0.9) 0%, rgba(239, 68, 68, 0.45) 55%, rgba(239, 68, 68, 0) 78%);
+      pointer-events: none;
+      z-index: 1;
+    }
+
     .coord-rank {
       position: absolute;
       top: 3px;
@@ -277,6 +286,7 @@
       font-weight: 700;
       opacity: 0.75;
       pointer-events: none;
+      z-index: 2;
     }
 
     .coord-file {
@@ -287,6 +297,7 @@
       font-weight: 700;
       opacity: 0.75;
       pointer-events: none;
+      z-index: 2;
     }
 
     .legal-dot {
@@ -610,7 +621,7 @@
         </div>
 
         <p class="hint">
-          Gemini only receives the move list (<code>1. e4 e5 2. Nf3...</code>) with zero legality checks—whatever move it picks plays directly on the board.
+          Gemini only receives the move list (<code>1. e4 e5 2. Nf3...</code>) with zero board updates or legality checks—whatever move it picks plays directly on the board, while checks and checkmates still register properly.
           Get a free key in <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>.
         </p>
       </div>
@@ -690,6 +701,8 @@
     let humanTargets = [];
     let lastMove = null;
     let gameWinner = null;
+    let gameDraw = false;
+    let gameEndReason = null;
     let isThinking = false;
     let soundEnabled = true;
     let abortController = null;
@@ -717,7 +730,7 @@
     const promoModal = document.getElementById('promoModal');
     const promoChoices = document.getElementById('promoChoices');
 
-    // --- Coordinate Helpers (non-shadowed names!) ---
+    // --- Coordinate Helpers ---
     function sqToRc(sq) {
       return { r: RANKS.indexOf(sq[1]), c: FILES.indexOf(sq[0]) };
     }
@@ -730,14 +743,22 @@
       return r >= 0 && r < 8 && c >= 0 && c < 8;
     }
 
-    function getPiece(sq) {
+    function getPiece(sq, grid = board) {
       const { r, c } = sqToRc(sq);
-      return inBounds(r, c) ? board[r][c] : null;
+      return inBounds(r, c) ? grid[r][c] : null;
     }
 
-    function setPiece(sq, piece) {
+    function setPiece(sq, piece, grid = board) {
       const { r, c } = sqToRc(sq);
-      if (inBounds(r, c)) board[r][c] = piece;
+      if (inBounds(r, c)) grid[r][c] = piece;
+    }
+
+    function cloneBoard(grid = board) {
+      return grid.map(row => row.map(cell => (cell ? { ...cell } : null)));
+    }
+
+    function isGameOver() {
+      return !!(gameWinner || gameDraw);
     }
 
     function initBoard() {
@@ -753,47 +774,131 @@
       epSquare = null;
       castling = { wK: true, wQ: true, bK: true, bQ: true };
       gameWinner = null;
+      gameDraw = false;
+      gameEndReason = null;
     }
 
     function takeSnapshot() {
       return {
-        board: board.map(row => row.map(cell => (cell ? { ...cell } : null))),
+        board: cloneBoard(board),
         turn,
         epSquare,
         castling: { ...castling },
         lastMove: lastMove ? { ...lastMove } : null,
-        gameWinner
+        gameWinner,
+        gameDraw,
+        gameEndReason
       };
     }
 
     function restoreSnapshot(snap) {
-      board = snap.board.map(row => row.map(cell => (cell ? { ...cell } : null)));
+      board = cloneBoard(snap.board);
       turn = snap.turn;
       epSquare = snap.epSquare;
       castling = { ...snap.castling };
       lastMove = snap.lastMove ? { ...snap.lastMove } : null;
       gameWinner = snap.gameWinner;
+      gameDraw = snap.gameDraw;
+      gameEndReason = snap.gameEndReason;
     }
 
-    function checkKingWinner() {
-      let hasW = false, hasB = false;
+    // --- Check, Attack & Legality Helpers ---
+    function findKing(color, grid = board) {
       for (let r = 0; r < 8; r++) {
         for (let c = 0; c < 8; c++) {
-          const p = board[r][c];
-          if (p && p.type === 'k') {
-            if (p.color === 'w') hasW = true;
-            if (p.color === 'b') hasB = true;
+          const p = grid[r][c];
+          if (p && p.type === 'k' && p.color === color) {
+            return { r, c, sq: rcToSq(r, c) };
           }
         }
       }
-      if (!hasW && hasB) gameWinner = 'b';
-      else if (!hasB && hasW) gameWinner = 'w';
-      else gameWinner = null;
+      return null;
     }
 
-    // --- Standard Chess Moves for Human UI ---
-    function getPieceReachSquares(sq, includeSpecial = true) {
-      const p = getPiece(sq);
+    function isSquareAttacked(r, c, attackerColor, grid = board) {
+      // Pawns
+      const pawnDir = attackerColor === 'w' ? 1 : -1;
+      for (const dc of [-1, 1]) {
+        const pr = r + pawnDir, pc = c + dc;
+        if (inBounds(pr, pc) && grid[pr][pc]?.color === attackerColor && grid[pr][pc]?.type === 'p') {
+          return true;
+        }
+      }
+
+      // Knights
+      for (const [dr, dc] of [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]]) {
+        const nr = r + dr, nc = c + dc;
+        if (inBounds(nr, nc) && grid[nr][nc]?.color === attackerColor && grid[nr][nc]?.type === 'n') {
+          return true;
+        }
+      }
+
+      // Kings
+      for (let dr = -1; dr <= 1; dr++) {
+        for (let dc = -1; dc <= 1; dc++) {
+          if (dr === 0 && dc === 0) continue;
+          const nr = r + dr, nc = c + dc;
+          if (inBounds(nr, nc) && grid[nr][nc]?.color === attackerColor && grid[nr][nc]?.type === 'k') {
+            return true;
+          }
+        }
+      }
+
+      // Diagonals (Bishops / Queens)
+      for (const [dr, dc] of [[-1,-1],[-1,1],[1,-1],[1,1]]) {
+        let nr = r + dr, nc = c + dc;
+        while (inBounds(nr, nc)) {
+          const cell = grid[nr][nc];
+          if (cell) {
+            if (cell.color === attackerColor && (cell.type === 'b' || cell.type === 'q')) return true;
+            break;
+          }
+          nr += dr;
+          nc += dc;
+        }
+      }
+
+      // Orthogonals (Rooks / Queens)
+      for (const [dr, dc] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+        let nr = r + dr, nc = c + dc;
+        while (inBounds(nr, nc)) {
+          const cell = grid[nr][nc];
+          if (cell) {
+            if (cell.color === attackerColor && (cell.type === 'r' || cell.type === 'q')) return true;
+            break;
+          }
+          nr += dr;
+          nc += dc;
+        }
+      }
+
+      return false;
+    }
+
+    function isInCheck(color, grid = board) {
+      const king = findKing(color, grid);
+      if (!king) return false;
+      const opp = color === 'w' ? 'b' : 'w';
+      return isSquareAttacked(king.r, king.c, opp, grid);
+    }
+
+    function checkKingWinner() {
+      const hasW = !!findKing('w');
+      const hasB = !!findKing('b');
+      if (!hasW && hasB) {
+        gameWinner = 'b';
+        gameEndReason = 'king-captured';
+      } else if (!hasB && hasW) {
+        gameWinner = 'w';
+        gameEndReason = 'king-captured';
+      } else {
+        gameWinner = null;
+      }
+    }
+
+    // --- Pseudo-legal & Full Legal Chess Moves ---
+    function getPieceReachSquares(sq, includeSpecial = true, grid = board) {
+      const p = getPiece(sq, grid);
       if (!p) return [];
       const { r, c } = sqToRc(sq);
       const targets = [];
@@ -802,9 +907,9 @@
       if (p.type === 'p') {
         const dir = p.color === 'w' ? -1 : 1;
         const startRank = p.color === 'w' ? 6 : 1;
-        if (inBounds(r + dir, c) && !board[r + dir][c]) {
+        if (inBounds(r + dir, c) && !grid[r + dir][c]) {
           targets.push({ to: rcToSq(r + dir, c), ep: false });
-          if (r === startRank && !board[r + 2 * dir][c]) {
+          if (r === startRank && !grid[r + 2 * dir][c]) {
             targets.push({ to: rcToSq(r + 2 * dir, c), ep: false });
           }
         }
@@ -812,7 +917,7 @@
           const nr = r + dir, nc = c + dc;
           if (!inBounds(nr, nc)) continue;
           const sqName = rcToSq(nr, nc);
-          if (board[nr][nc]?.color === enemy) {
+          if (grid[nr][nc]?.color === enemy) {
             targets.push({ to: sqName, ep: false });
           } else if (includeSpecial && epSquare === sqName) {
             targets.push({ to: sqName, ep: true });
@@ -821,7 +926,7 @@
       } else if (p.type === 'n') {
         for (const [dr, dc] of [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]]) {
           const nr = r + dr, nc = c + dc;
-          if (inBounds(nr, nc) && board[nr][nc]?.color !== p.color) {
+          if (inBounds(nr, nc) && grid[nr][nc]?.color !== p.color) {
             targets.push({ to: rcToSq(nr, nc) });
           }
         }
@@ -832,10 +937,10 @@
         for (const [dr, dc] of dirs) {
           let nr = r + dr, nc = c + dc;
           while (inBounds(nr, nc)) {
-            if (!board[nr][nc]) {
+            if (!grid[nr][nc]) {
               targets.push({ to: rcToSq(nr, nc) });
             } else {
-              if (board[nr][nc].color !== p.color) targets.push({ to: rcToSq(nr, nc) });
+              if (grid[nr][nc].color !== p.color) targets.push({ to: rcToSq(nr, nc) });
               break;
             }
             nr += dr;
@@ -847,18 +952,36 @@
           for (let dc = -1; dc <= 1; dc++) {
             if (dr === 0 && dc === 0) continue;
             const nr = r + dr, nc = c + dc;
-            if (inBounds(nr, nc) && board[nr][nc]?.color !== p.color) {
+            if (inBounds(nr, nc) && grid[nr][nc]?.color !== p.color) {
               targets.push({ to: rcToSq(nr, nc) });
             }
           }
         }
         if (includeSpecial) {
           const homeR = p.color === 'w' ? 7 : 0;
-          if (r === homeR && c === 4) {
-            if (castling[p.color + 'K'] && board[homeR][7]?.type === 'r' && board[homeR][7]?.color === p.color && !board[homeR][5] && !board[homeR][6]) {
+          const opp = enemy;
+          if (r === homeR && c === 4 && !isSquareAttacked(homeR, 4, opp, grid)) {
+            if (
+              castling[p.color + 'K'] &&
+              grid[homeR][7]?.type === 'r' &&
+              grid[homeR][7]?.color === p.color &&
+              !grid[homeR][5] &&
+              !grid[homeR][6] &&
+              !isSquareAttacked(homeR, 5, opp, grid) &&
+              !isSquareAttacked(homeR, 6, opp, grid)
+            ) {
               targets.push({ to: rcToSq(homeR, 6), castle: 'K' });
             }
-            if (castling[p.color + 'Q'] && board[homeR][0]?.type === 'r' && board[homeR][0]?.color === p.color && !board[homeR][1] && !board[homeR][2] && !board[homeR][3]) {
+            if (
+              castling[p.color + 'Q'] &&
+              grid[homeR][0]?.type === 'r' &&
+              grid[homeR][0]?.color === p.color &&
+              !grid[homeR][1] &&
+              !grid[homeR][2] &&
+              !grid[homeR][3] &&
+              !isSquareAttacked(homeR, 3, opp, grid) &&
+              !isSquareAttacked(homeR, 2, opp, grid)
+            ) {
               targets.push({ to: rcToSq(homeR, 2), castle: 'Q' });
             }
           }
@@ -866,6 +989,56 @@
       }
 
       return targets;
+    }
+
+    function simulateMoveOnBoard(fromSq, moveInfo, grid = board) {
+      const next = cloneBoard(grid);
+      const piece = getPiece(fromSq, next);
+      if (!piece) return next;
+
+      if (moveInfo.ep) {
+        const capSq = moveInfo.to[0] + fromSq[1];
+        setPiece(capSq, null, next);
+      }
+
+      setPiece(fromSq, null, next);
+      setPiece(moveInfo.to, { type: piece.type, color: piece.color }, next);
+
+      if (moveInfo.castle === 'K') {
+        const rank = piece.color === 'w' ? '1' : '8';
+        setPiece('f' + rank, getPiece('h' + rank, next), next);
+        setPiece('h' + rank, null, next);
+      } else if (moveInfo.castle === 'Q') {
+        const rank = piece.color === 'w' ? '1' : '8';
+        setPiece('d' + rank, getPiece('a' + rank, next), next);
+        setPiece('a' + rank, null, next);
+      }
+
+      return next;
+    }
+
+    function getLegalMoves(sq, grid = board) {
+      const p = getPiece(sq, grid);
+      if (!p) return [];
+      const pseudo = getPieceReachSquares(sq, true, grid);
+      return pseudo.filter(moveInfo => {
+        const target = getPiece(moveInfo.to, grid);
+        // If the opponent somehow left their king exposed due to an illegal move, capturing it wins immediately
+        if (target?.type === 'k' && target?.color !== p.color) return true;
+        const nextGrid = simulateMoveOnBoard(sq, moveInfo, grid);
+        return !isInCheck(p.color, nextGrid);
+      });
+    }
+
+    function hasAnyLegalMove(color, grid = board) {
+      for (let r = 0; r < 8; r++) {
+        for (let c = 0; c < 8; c++) {
+          if (grid[r][c]?.color === color) {
+            if (getLegalMoves(rcToSq(r, c), grid).length > 0) return true;
+          }
+        }
+      }
+      return false;
     }
 
     function formatHumanSan(fromSq, targetSq, piece, capturedType, promo, castleType) {
@@ -884,7 +1057,7 @@
         for (let c = 0; c < 8; c++) {
           const sq = rcToSq(r, c);
           if (sq !== fromSq && board[r][c]?.type === piece.type && board[r][c]?.color === piece.color) {
-            if (getPieceReachSquares(sq, false).some(m => m.to === targetSq)) {
+            if (getLegalMoves(sq).some(m => m.to === targetSq)) {
               peers.push(sq);
             }
           }
@@ -899,6 +1072,13 @@
       }
 
       return `${piece.type.toUpperCase()}${disambig}${capturedType ? 'x' : ''}${targetSq}`;
+    }
+
+    function updateCastlingForRookSquare(sq) {
+      if (sq === 'h1') castling.wK = false;
+      if (sq === 'a1') castling.wQ = false;
+      if (sq === 'h8') castling.bK = false;
+      if (sq === 'a8') castling.bQ = false;
     }
 
     function executeHumanMove(fromSq, targetSq, promo = null) {
@@ -916,7 +1096,7 @@
         setPiece(capSq, null);
       }
 
-      const san = formatHumanSan(fromSq, targetSq, piece, capturedType, promo, moveInfo.castle);
+      let san = formatHumanSan(fromSq, targetSq, piece, capturedType, promo, moveInfo.castle);
 
       setPiece(fromSq, null);
       setPiece(targetSq, { type: promo || piece.type, color: piece.color });
@@ -940,14 +1120,28 @@
         castling[piece.color + 'K'] = false;
         castling[piece.color + 'Q'] = false;
       }
-      if (fromSq === 'h1' || targetSq === 'h1') castling.wK = false;
-      if (fromSq === 'a1' || targetSq === 'a1') castling.wQ = false;
-      if (fromSq === 'h8' || targetSq === 'h8') castling.bK = false;
-      if (fromSq === 'a8' || targetSq === 'a8') castling.bQ = false;
+      updateCastlingForRookSquare(fromSq);
+      updateCastlingForRookSquare(targetSq);
 
-      turn = humanColor === 'w' ? 'b' : 'w';
+      const geminiColor = humanColor === 'w' ? 'b' : 'w';
+      turn = geminiColor;
       lastMove = { from: fromSq, to: targetSq };
       checkKingWinner();
+
+      if (!gameWinner) {
+        const geminiInCheck = isInCheck(geminiColor);
+        const geminiHasMove = hasAnyLegalMove(geminiColor);
+        if (geminiInCheck && !geminiHasMove) {
+          san += '#';
+          gameWinner = humanColor;
+          gameEndReason = 'checkmate';
+        } else if (!geminiInCheck && !geminiHasMove) {
+          gameDraw = true;
+          gameEndReason = 'stalemate';
+        } else if (geminiInCheck) {
+          san += '+';
+        }
+      }
 
       moveHistory.push({
         san,
@@ -965,14 +1159,13 @@
       renderMoveList();
       updateStatusUI();
 
-      if (!gameWinner) {
+      if (!isGameOver()) {
         requestGeminiMove();
       }
     }
 
     // --- Blind Execution of Whatever Move Gemini Outputs ---
     function applyGeminiMoveBlindly(rawMove, geminiColor) {
-      // Strip stray move numbers like "1... e5" or "2. Nf6"
       const clean = rawMove
         .trim()
         .replace(/^["'`]+|["'`]+$/g, '')
@@ -981,6 +1174,7 @@
       const base = clean.replace(/[+#!?]+$/g, '');
       const snapshotBefore = takeSnapshot();
       const homeRank = geminiColor === 'w' ? '1' : '8';
+      const prevEpSquare = epSquare;
 
       const findPieces = (type) => {
         const list = [];
@@ -1004,7 +1198,9 @@
         if (getPiece(rFrom)?.type === 'r') setPiece(rFrom, null);
         setPiece(kTo, { type: 'k', color: geminiColor });
         setPiece(rTo, { type: 'r', color: geminiColor });
-        return finishGeminiMove(clean, geminiColor, kFrom, kTo, cap, snapshotBefore);
+        castling[geminiColor + 'K'] = false;
+        castling[geminiColor + 'Q'] = false;
+        return finishGeminiMove(base, geminiColor, kFrom, kTo, cap, snapshotBefore, 'k');
       }
 
       if (/^(O-O|0-0)$/i.test(base)) {
@@ -1017,7 +1213,9 @@
         if (getPiece(rFrom)?.type === 'r') setPiece(rFrom, null);
         setPiece(kTo, { type: 'k', color: geminiColor });
         setPiece(rTo, { type: 'r', color: geminiColor });
-        return finishGeminiMove(clean, geminiColor, kFrom, kTo, cap, snapshotBefore);
+        castling[geminiColor + 'K'] = false;
+        castling[geminiColor + 'Q'] = false;
+        return finishGeminiMove(base, geminiColor, kFrom, kTo, cap, snapshotBefore, 'k');
       }
 
       const uci = base.match(/^([a-h][1-8])([a-h][1-8])([qrbn])?$/i);
@@ -1026,27 +1224,36 @@
         const targetSq = uci[2].toLowerCase();
         const promo = uci[3]?.toLowerCase() || null;
         const src = getPiece(fromSq);
-        const cap = getPiece(targetSq)?.type || null;
+        let cap = getPiece(targetSq)?.type || null;
+        if (src?.type === 'p' && targetSq === prevEpSquare && !cap) {
+          const epCapSq = targetSq[0] + fromSq[1];
+          if (getPiece(epCapSq)?.type === 'p') {
+            cap = 'p';
+            setPiece(epCapSq, null);
+          }
+        }
         if (src) setPiece(fromSq, null);
         setPiece(targetSq, { type: promo || src?.type || 'p', color: geminiColor });
-        return finishGeminiMove(clean, geminiColor, fromSq, targetSq, cap, snapshotBefore);
+        return finishGeminiMove(base, geminiColor, fromSq, targetSq, cap, snapshotBefore, src?.type || 'p');
       }
 
       let work = base;
       let promo = null;
-      const promoMatch = work.match(/=([QRBN])$/i);
+      const promoMatch = work.match(/^(.+[a-h][1-8])=?([QRBN])$/i);
       if (promoMatch) {
-        promo = promoMatch[1].toLowerCase();
-        work = work.slice(0, -promoMatch[0].length);
+        work = promoMatch[1];
+        promo = promoMatch[2].toLowerCase();
       }
 
       const sqMatch = work.match(/([a-h][1-8])$/i);
       if (!sqMatch) {
-        return finishGeminiMove(clean, geminiColor, null, null, null, snapshotBefore);
+        return finishGeminiMove(base || clean, geminiColor, null, null, null, snapshotBefore, null);
       }
 
       const targetSq = sqMatch[1].toLowerCase();
-      const prefix = work.slice(0, -2).replace(/x/gi, '');
+      const rawPrefix = work.slice(0, -2);
+      const hadX = /x/i.test(rawPrefix);
+      const prefix = rawPrefix.replace(/x/gi, '');
 
       let pieceType = 'p';
       let disambig = prefix;
@@ -1062,6 +1269,9 @@
       if (fromFile) {
         const byFile = candidates.filter(s => s[0] === fromFile);
         if (byFile.length > 0) candidates = byFile;
+      } else if (pieceType === 'p' && !hadX) {
+        const sameFile = candidates.filter(s => s[0] === targetSq[0]);
+        if (sameFile.length > 0) candidates = sameFile;
       }
       if (fromRank) {
         const byRank = candidates.filter(s => s[1] === fromRank);
@@ -1079,19 +1289,61 @@
       });
 
       const fromSq = candidates[0] || null;
-      const cap = getPiece(targetSq)?.type || null;
+      let cap = getPiece(targetSq)?.type || null;
+
+      if (pieceType === 'p' && targetSq === prevEpSquare && !cap && fromSq) {
+        const epCapSq = targetSq[0] + fromSq[1];
+        if (getPiece(epCapSq)?.color === humanColor && getPiece(epCapSq)?.type === 'p') {
+          cap = 'p';
+          setPiece(epCapSq, null);
+        }
+      }
 
       if (fromSq) setPiece(fromSq, null);
       setPiece(targetSq, { type: promo || pieceType, color: geminiColor });
 
-      return finishGeminiMove(clean, geminiColor, fromSq || targetSq, targetSq, cap, snapshotBefore);
+      return finishGeminiMove(base, geminiColor, fromSq || targetSq, targetSq, cap, snapshotBefore, pieceType);
     }
 
-    function finishGeminiMove(san, geminiColor, fromSq, targetSq, capturedType, snapshotBefore) {
+    function finishGeminiMove(baseSan, geminiColor, fromSq, targetSq, capturedType, snapshotBefore, movedType) {
       epSquare = null;
+      if (
+        movedType === 'p' &&
+        fromSq &&
+        targetSq &&
+        fromSq[0] === targetSq[0] &&
+        Math.abs(sqToRc(fromSq).r - sqToRc(targetSq).r) === 2
+      ) {
+        const midR = (sqToRc(fromSq).r + sqToRc(targetSq).r) / 2;
+        epSquare = rcToSq(midR, sqToRc(fromSq).c);
+      }
+
+      if (movedType === 'k') {
+        castling[geminiColor + 'K'] = false;
+        castling[geminiColor + 'Q'] = false;
+      }
+      if (fromSq) updateCastlingForRookSquare(fromSq);
+      if (targetSq) updateCastlingForRookSquare(targetSq);
+
       turn = humanColor;
       lastMove = fromSq && targetSq ? { from: fromSq, to: targetSq } : null;
       checkKingWinner();
+
+      let san = baseSan;
+      if (!gameWinner) {
+        const humanInCheck = isInCheck(humanColor);
+        const humanHasMove = hasAnyLegalMove(humanColor);
+        if (humanInCheck && !humanHasMove) {
+          san += '#';
+          gameWinner = geminiColor;
+          gameEndReason = 'checkmate';
+        } else if (!humanInCheck && !humanHasMove) {
+          gameDraw = true;
+          gameEndReason = 'stalemate';
+        } else if (humanInCheck) {
+          san += '+';
+        }
+      }
 
       moveHistory.push({
         san,
@@ -1224,16 +1476,15 @@
           pieceSlot.className = 'piece';
           pieceSlot.addEventListener('dragstart', (e) => {
             const p = getPiece(sqName);
-            const canDrag = p && !isThinking && !gameWinner && turn === humanColor && p.color === humanColor;
+            const canDrag = p && !isThinking && !isGameOver() && turn === humanColor && p.color === humanColor;
             if (!canDrag) {
               e.preventDefault();
               return;
             }
             e.dataTransfer.setData('text/plain', sqName);
             e.dataTransfer.effectAllowed = 'move';
-            // Update highlights without destroying DOM elements!
             selectedSquare = sqName;
-            humanTargets = getPieceReachSquares(sqName, true);
+            humanTargets = getLegalMoves(sqName);
             syncHighlights();
           });
           sqEl.appendChild(pieceSlot);
@@ -1265,6 +1516,9 @@
 
     function syncHighlights() {
       const targetSet = new Set(humanTargets.map(m => m.to));
+      const wKingCheckSq = isInCheck('w') ? findKing('w')?.sq : null;
+      const bKingCheckSq = isInCheck('b') ? findKing('b')?.sq : null;
+
       for (let r = 0; r < 8; r++) {
         for (let c = 0; c < 8; c++) {
           const sqName = rcToSq(r, c);
@@ -1275,6 +1529,7 @@
 
           sqEl.classList.toggle('last-move', !!(lastMove && (lastMove.from === sqName || lastMove.to === sqName)));
           sqEl.classList.toggle('selected', selectedSquare === sqName);
+          sqEl.classList.toggle('in-check', sqName === wKingCheckSq || sqName === bKingCheckSq);
 
           const isTarget = targetSet.has(sqName);
           sqEl.classList.toggle('target-empty', isTarget && !p);
@@ -1298,7 +1553,7 @@
             entry.pieceSlot.style.display = newKey ? 'flex' : 'none';
           }
 
-          const canDrag = !!(p && !isThinking && !gameWinner && turn === humanColor && p.color === humanColor);
+          const canDrag = !!(p && !isThinking && !isGameOver() && turn === humanColor && p.color === humanColor);
           entry.pieceSlot.draggable = canDrag;
           entry.pieceSlot.style.cursor = canDrag ? 'grab' : 'pointer';
         }
@@ -1308,7 +1563,7 @@
 
     function selectSquare(sqName) {
       selectedSquare = sqName;
-      humanTargets = getPieceReachSquares(sqName, true);
+      humanTargets = getLegalMoves(sqName);
       syncHighlights();
     }
 
@@ -1319,7 +1574,7 @@
     }
 
     function handleSquareClick(sqName) {
-      if (isThinking || gameWinner || turn !== humanColor) return;
+      if (isThinking || isGameOver() || turn !== humanColor) return;
 
       if (selectedSquare && humanTargets.some(m => m.to === sqName)) {
         attemptHumanMove(selectedSquare, sqName);
@@ -1373,6 +1628,14 @@
       promoModal.classList.add('open');
     }
 
+    promoModal.addEventListener('click', (e) => {
+      if (e.target === promoModal) {
+        promoModal.classList.remove('open');
+        pendingPromotion = null;
+        clearSelection();
+      }
+    });
+
     function formatMovesString() {
       if (moveHistory.length === 0) return '';
       const chunks = [];
@@ -1402,7 +1665,7 @@
       topDot.className = 'turn-dot';
       bottomDot.className = 'turn-dot';
 
-      if (!gameWinner) {
+      if (!isGameOver()) {
         if (turn === topColor) {
           topDot.classList.add(isThinking && topColor !== humanColor ? 'thinking' : 'active');
         } else {
@@ -1470,11 +1733,21 @@
 
     function updateStatusUI() {
       undoBtn.disabled = isThinking || moveHistory.length === 0;
-      retryBtn.disabled = isThinking || !!gameWinner || turn === humanColor;
+      retryBtn.disabled = isThinking || isGameOver() || turn === humanColor;
 
       if (gameWinner) {
-        const msg = gameWinner === humanColor ? 'You captured Gemini’s King!' : 'Gemini captured your King!';
-        setStatus(msg, gameWinner === humanColor ? 'win' : 'normal');
+        if (gameEndReason === 'checkmate') {
+          const msg = gameWinner === humanColor ? 'Checkmate! You win!' : 'Checkmate! Gemini wins!';
+          setStatus(msg, gameWinner === humanColor ? 'win' : 'error');
+        } else {
+          const msg = gameWinner === humanColor ? 'You captured Gemini’s King!' : 'Gemini captured your King!';
+          setStatus(msg, gameWinner === humanColor ? 'win' : 'error');
+        }
+        return;
+      }
+
+      if (gameDraw) {
+        setStatus('Stalemate! Draw.');
         return;
       }
 
@@ -1483,7 +1756,14 @@
       } else if (!apiKey) {
         setStatus('Save your Gemini API key above to start.');
       } else if (turn === humanColor) {
-        setStatus('Your turn to move.');
+        const geminiColor = humanColor === 'w' ? 'b' : 'w';
+        if (isInCheck(humanColor)) {
+          setStatus('Check! Your turn to move.', 'error');
+        } else if (isInCheck(geminiColor)) {
+          setStatus('Your turn — Gemini left its King in check!');
+        } else {
+          setStatus('Your turn to move.');
+        }
       } else {
         setStatus("Gemini's turn (click Retry Gemini if needed).");
       }
@@ -1535,12 +1815,14 @@
       }
 
       if (family === 'gemma4') {
+        const gemmaLevel = thinkingSetting === 'off' ? 'minimal' : 'high';
         return {
           contents: [{
             role: 'user',
             parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }]
           }],
           generationConfig: {
+            thinkingConfig: { thinkingLevel: gemmaLevel },
             responseMimeType: 'application/json',
             responseSchema: {
               type: 'OBJECT',
@@ -1596,10 +1878,12 @@
       }
 
       const data = await response.json();
-      return data?.candidates?.[0]?.content?.parts
-        ?.filter(p => typeof p.text === 'string')
-        ?.map(p => p.text)
-        ?.join('') || '';
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const answerParts = parts.filter(p => typeof p.text === 'string' && !p.thought);
+      const textParts = answerParts.length > 0
+        ? answerParts
+        : parts.filter(p => typeof p.text === 'string');
+      return textParts.map(p => p.text).join('') || '';
     }
 
     function markCooldown(modelId, status, errMsg) {
@@ -1615,7 +1899,7 @@
     }
 
     async function requestGeminiMove() {
-      if (gameWinner || turn === humanColor) return;
+      if (isGameOver() || turn === humanColor) return;
 
       if (!apiKey) {
         setStatus('Please enter and save your Gemini API key first.', 'error');
@@ -1722,7 +2006,7 @@
       saveSettings();
       if (apiKey) {
         setStatus(turn === humanColor ? 'API key saved! Make your move.' : 'API key saved!');
-        if (turn !== humanColor && !gameWinner && !isThinking) {
+        if (turn !== humanColor && !isGameOver() && !isThinking) {
           requestGeminiMove();
         }
       } else {
@@ -1787,7 +2071,7 @@
     });
 
     retryBtn.addEventListener('click', () => {
-      if (!isThinking && !gameWinner && turn !== humanColor) {
+      if (!isThinking && !isGameOver() && turn !== humanColor) {
         requestGeminiMove();
       }
     });
